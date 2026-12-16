@@ -27,17 +27,32 @@ export type GatewayOptions = {
   /** Skip a model after this many consecutive in-stream failures. */
   breakerThreshold?: number;
   breakerCooldownMs?: number;
+  /** Abort when the downstream client disconnects. */
+  signal?: AbortSignal;
 };
 
 type AttemptResult =
-  | { kind: "committed"; response: Response; reader: ReadableStreamDefaultReader<Uint8Array>; model: string; pending: Uint8Array[] }
+  | {
+      kind: "committed";
+      response: Response;
+      reader: ReadableStreamDefaultReader<Uint8Array>;
+      model: string;
+      pending: string[];
+      abort: () => void;
+    }
   | { kind: "retryable"; reason: string }
   | { kind: "fatal"; status: number; body: string };
 
 class CircuitBreaker {
   private failures = new Map<string, number>();
   private openUntil = new Map<string, number>();
-  constructor(private threshold: number, private cooldownMs: number) {}
+  private threshold: number;
+  private cooldownMs: number;
+
+  constructor(threshold: number, cooldownMs: number) {
+    this.threshold = threshold;
+    this.cooldownMs = cooldownMs;
+  }
 
   available(model: string, now = Date.now()): boolean {
     return (this.openUntil.get(model) ?? 0) <= now;
@@ -55,22 +70,44 @@ class CircuitBreaker {
   }
 }
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+/**
+ * Incremental SSE parser that works on complete events, never on raw reads.
+ * A read() may split an event or a multi-byte UTF-8 character in half.
+ */
+class SseParser {
+  private decoder = new TextDecoder();
+  private buffer = "";
 
-/** Split complete SSE events out of a byte buffer. */
-function drainEvents(buffer: Uint8Array): { events: string[]; rest: Uint8Array } {
-  const text = decoder.decode(buffer, { stream: true });
-  const parts = text.split(/\r?\n\r?\n/);
-  const restText = parts.pop() ?? "";
-  return {
-    events: parts.filter((p) => p.trim().length > 0),
-    rest: encoder.encode(restText),
-  };
+  push(chunk: Uint8Array): string[] {
+    this.buffer += this.decoder.decode(chunk, { stream: true });
+    return this.drain();
+  }
+
+  flush(): string[] {
+    this.buffer += this.decoder.decode();
+    const events = this.drain();
+    if (this.buffer.trim().length > 0) {
+      events.push(this.buffer);
+      this.buffer = "";
+    }
+    return events;
+  }
+
+  private drain(): string[] {
+    const events: string[] = [];
+    let match = /\r?\n\r?\n/.exec(this.buffer);
+    while (match) {
+      const event = this.buffer.slice(0, match.index);
+      this.buffer = this.buffer.slice(match.index + match[0].length);
+      if (event.trim().length > 0) events.push(event);
+      match = /\r?\n\r?\n/.exec(this.buffer);
+    }
+    return events;
+  }
 }
 
 function parseEvent(event: string): { data: string | null; comment: boolean } {
-  let data: string[] = [];
+  const data: string[] = [];
   let comment = false;
   for (const line of event.split(/\r?\n/)) {
     if (line.startsWith(":")) comment = true;
@@ -99,18 +136,51 @@ function isRetryableStatus(status: number): boolean {
   return status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;
 }
 
+/** Reject as soon as the signal aborts, even if the body stream ignores it. */
+function readWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (result) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function attemptModel(
   target: ModelTarget,
   body: ChatRequest,
   ttftMs: number,
   fetchImpl: typeof fetch,
+  clientSignal?: AbortSignal,
 ): Promise<AttemptResult> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    controller.abort("ttft");
+    controller.abort(new Error("ttft"));
   }, ttftMs);
+  const onClientAbort = () => controller.abort(clientSignal?.reason ?? new Error("client disconnected"));
+  if (clientSignal) {
+    if (clientSignal.aborted) onClientAbort();
+    else clientSignal.addEventListener("abort", onClientAbort, { once: true });
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    clientSignal?.removeEventListener("abort", onClientAbort);
+  };
+  const abort = () => controller.abort(new Error("failover"));
 
   let res: Response;
   try {
@@ -126,12 +196,12 @@ async function attemptModel(
       signal: controller.signal,
     });
   } catch (err) {
-    clearTimeout(timer);
+    cleanup();
     return { kind: "retryable", reason: `fetch failed: ${String(err)}` };
   }
 
   if (!res.ok) {
-    clearTimeout(timer);
+    cleanup();
     const text = await res.text().catch(() => "");
     if (isRetryableStatus(res.status)) return { kind: "retryable", reason: `HTTP ${res.status}` };
     return { kind: "fatal", status: res.status, body: text };
@@ -141,7 +211,7 @@ async function attemptModel(
   if (!contentType.includes("text/event-stream")) {
     // Some OpenAI-compatible providers return a JSON error body with HTTP 200.
     const text = await res.text().catch(() => "");
-    clearTimeout(timer);
+    cleanup();
     let payload: unknown = null;
     try { payload = JSON.parse(text); } catch { /* ignore */ }
     if (isErrorPayload(payload)) return { kind: "retryable", reason: "200 JSON error body" };
@@ -149,66 +219,66 @@ async function attemptModel(
   }
 
   if (!res.body) {
-    clearTimeout(timer);
+    cleanup();
     return { kind: "retryable", reason: "empty body" };
   }
 
   const reader = res.body.getReader();
-  let buffer = new Uint8Array(0);
-  const pending: Uint8Array[] = [];
+  const parser = new SseParser();
+  const pending: string[] = [];
 
   while (true) {
     let chunk: ReadableStreamReadResult<Uint8Array>;
     try {
-      chunk = await reader.read();
+      chunk = await readWithAbort(reader, controller.signal);
     } catch (err) {
-      clearTimeout(timer);
+      cleanup();
+      abort();
       await reader.cancel().catch(() => {});
-      return { kind: "retryable", reason: `read failed: ${String(err)}` };
+      return { kind: "retryable", reason: timedOut ? "TTFT timeout" : `read failed: ${String(err)}` };
     }
 
     if (chunk.done) {
-      clearTimeout(timer);
+      cleanup();
+      if (timedOut) {
+        abort();
+        return { kind: "retryable", reason: "TTFT timeout" };
+      }
       return { kind: "retryable", reason: "stream closed before content" };
     }
 
-    const merged = new Uint8Array(buffer.length + chunk.value.length);
-    merged.set(buffer);
-    merged.set(chunk.value, buffer.length);
-    buffer = merged;
-
-    const { events, rest } = drainEvents(buffer);
-    buffer = rest;
-
-    for (const event of events) {
+    for (const event of parser.push(chunk.value)) {
       const { data } = parseEvent(event);
-      if (data === null) continue; // keepalive comment
+      if (data === null) {
+        pending.push(event); // keepalive comment or non-data field
+        continue;
+      }
       if (data === "[DONE]") {
-        clearTimeout(timer);
+        cleanup();
+        abort();
+        await reader.cancel().catch(() => {});
         return { kind: "retryable", reason: "DONE before content" };
       }
       let payload: unknown;
       try { payload = JSON.parse(data); } catch {
-        clearTimeout(timer);
+        cleanup();
+        abort();
+        await reader.cancel().catch(() => {});
         return { kind: "retryable", reason: "invalid JSON before content" };
       }
       if (isErrorPayload(payload)) {
-        clearTimeout(timer);
+        cleanup();
+        abort();
+        await reader.cancel().catch(() => {});
         return { kind: "retryable", reason: "in-stream error before content" };
       }
       if (isContentDelta(payload)) {
-        clearTimeout(timer);
-        pending.push(encoder.encode(`data: ${data}\n\n`));
-        return { kind: "committed", response: res, reader, model: target.name, pending };
+        cleanup();
+        pending.push(event);
+        return { kind: "committed", response: res, reader, model: target.name, pending, abort };
       }
       // Role-only delta or metadata: hold it until we know the model works.
-      pending.push(encoder.encode(`data: ${data}\n\n`));
-    }
-
-    if (timedOut) {
-      clearTimeout(timer);
-      await reader.cancel().catch(() => {});
-      return { kind: "retryable", reason: "TTFT timeout" };
+      pending.push(event);
     }
   }
 }
@@ -231,7 +301,7 @@ export async function handleChat(
 
   for (const target of opts.models) {
     if (!breaker.available(target.name)) continue;
-    const result = await attemptModel(target, body, ttftMs, fetchImpl);
+    const result = await attemptModel(target, body, ttftMs, fetchImpl, opts.signal);
     if (result.kind === "fatal") {
       fatal = { status: result.status, body: result.body };
       break;
@@ -243,45 +313,48 @@ export async function handleChat(
     }
 
     breaker.success(target.name);
-    const { reader, pending } = result;
+    const { reader, pending, abort } = result;
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
-        for (const p of pending) controller.enqueue(p);
-        let buffer = new Uint8Array(0);
+        const enc = new TextEncoder();
+        const parser = new SseParser();
+        const emit = (s: string) => controller.enqueue(enc.encode(s));
+        const finishWithError = async (error: unknown) => {
+          emit(`data: ${JSON.stringify({ error, failed_over: false, model: result.model })}\n\n`);
+          emit("data: [DONE]\n\n");
+          abort();
+          await reader.cancel().catch(() => {});
+          controller.close();
+        };
+        for (const event of pending) emit(`${event}\n\n`);
         try {
           while (true) {
-            const { done, value } = await reader.read();
+            const { done, value } = await readWithAbort(reader, opts.signal ?? new AbortController().signal);
             if (done) break;
-            const merged = new Uint8Array(buffer.length + value.length);
-            merged.set(buffer);
-            merged.set(value, buffer.length);
-            buffer = merged;
-            const { events, rest } = drainEvents(buffer);
-            buffer = rest;
-            for (const event of events) {
+            for (const event of parser.push(value)) {
               const { data } = parseEvent(event);
-              if (data === null) { controller.enqueue(encoder.encode(event + "\n\n")); continue; }
+              if (data === null) { emit(`${event}\n\n`); continue; }
               let payload: unknown = null;
               try { payload = JSON.parse(data); } catch { /* forward raw */ }
               if (isErrorPayload(payload)) {
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: (payload as any).error, failed_over: false, model: result.model })}\n\n`));
-                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-                await reader.cancel().catch(() => {});
+                await finishWithError((payload as any).error);
+                return;
+              }
+              emit(`${event}\n\n`);
+              if (data === "[DONE]") {
                 controller.close();
                 return;
               }
-              controller.enqueue(encoder.encode(`data: ${data}\n\n`));
             }
           }
-          if (buffer.length) controller.enqueue(buffer);
+          for (const event of parser.flush()) emit(`${event}\n\n`);
           controller.close();
         } catch (err) {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: String(err), type: "stream_error" }, model: result.model })}\n\n`));
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
+          await finishWithError({ message: String(err), type: "stream_error" });
         }
       },
       cancel() {
+        abort();
         reader.cancel().catch(() => {});
       },
     });

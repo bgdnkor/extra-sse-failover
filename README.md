@@ -82,15 +82,29 @@ attempt(model):
 
 ## Testing
 
-Use a fake upstream that can emit each failure mode deterministically:
+`failover.test.ts` uses Node 24's built-in test runner and a fake upstream that emits each failure mode deterministically:
 
 - 200 + role-only delta + `{"error":...}`
 - 200 + `Content-Type: application/json` error body
 - 200 + keepalive comments forever (TTFT timeout)
-- 200 + partial SSE event split across two TCP writes
+- 200 + partial SSE event and split multi-byte UTF-8 across two TCP writes
 - 200 + content delta then `{"error":...}` (post-commit)
+- 400-class content error (fatal, no failover)
+- downstream client disconnect aborts the upstream fetch
 
-Assert which model answered, whether the client saw an error event, and that the aborted upstream fetch actually received the abort signal.
+```bash
+node --test failover.test.ts
+```
+
+The tests assert which model answered, whether the client saw an error event, that UTF-8 survives chunk boundaries, and that the aborted upstream fetch actually received the abort signal.
+
+## Implementation notes
+
+- `SseParser` keeps a streaming `TextDecoder` and splits only on complete `\n\n` / `\r\n\r\n` event boundaries, so a `read()` that ends mid-event or mid-character is safe.
+- The TTFT timer aborts the `AbortController` passed to `fetch`, and `readWithAbort` races `reader.read()` against that signal so a provider that ignores the signal still fails over on time.
+- Before commit, role-only deltas and keepalive comments are buffered and replayed verbatim to the winning model's stream.
+- After commit, an in-stream error aborts the upstream fetch, emits `data: {"error":...,"failed_over":false,"model":...}` and `data: [DONE]`.
+- Client disconnect (`signal` option or stream `cancel()`) aborts the active upstream attempt and stops trying further models.
 
 ---
 
